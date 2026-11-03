@@ -157,7 +157,7 @@ for _, mode in ipairs({"modern", "legacy"}) do
 
             local textures, mascot = 0
             for _, node in ipairs(u.nodes) do
-               if node.parent == panel and node.kind == "Texture" then
+               if node.parent == u.content(panel) and node.kind == "Texture" then
                   textures = textures + 1
                   mascot = node
                end
@@ -300,11 +300,11 @@ for _, mode in ipairs({"modern", "legacy"}) do
          "hidden backend actions changed")
       local buttons = 0
       for _, node in ipairs(u.nodes) do
-         if node.parent == p and node.kind == "Button" then
+         if node.parent == u.content(p) and node.kind == "Button" then
             buttons = buttons + 1
          end
       end
-      check(buttons == 3, "extra visible action")
+      check(buttons == 4, "expected Apply/Import/Export and Restore backup actions")
       check(s.envArg.CreateSettingsPanel(a) == p, "registration not idempotent")
       check(u.acquires.Dropdown == 1 and u.acquires.MultiLineEditBox == 1,
          "main controls reacquired")
@@ -745,12 +745,98 @@ local function replaceOnce(text, before, after)
    return text:sub(1, first - 1) .. after .. text:sub(last + 1)
 end
 
+local function trayMetadata(text)
+   return replaceOnce(text, "## Title: Copybara Reforged\n",
+      "## Title: Copybara Reforged\n"
+      .. "## IconTexture: Interface\\AddOns\\Copybara\\Media\\copybara-reforged-tray.tga\n"
+      .. "## AddonCompartmentFunc: Copybara_OnAddonCompartmentClick\n")
+end
+local function playerChangelogGuidance(text)
+   local anchor = "Use Ponytail Full for coding and review, and Humanizer for public copy. Route substantive implementation and simplification through the existing Bluehost workflow. Keep the urgent Export fix separate from branding and scope changes."
+   local current = "Use Ponytail Full for coding and review, and Humanizer for public copy. Route substantive implementation and simplification through the existing authenticated Hostinger AI Router/helper while Bluehost is capped; do not use Bluehost under the current user direction. Keep the urgent Export fix separate from branding and scope changes."
+   text = replaceOnce(text, anchor, current .. "\n\nChangelogs must describe changes players notice. Never include developer notes or developer-only bug fixes, implementation details, build/test/CI changes, or internal maintenance. Keep relevant user-facing fixes in plain language. Apply Humanizer to all new or revised CurseForge/Wago descriptions and changelogs.")
+   return replaceOnce(text,
+      "- Send heavy implementation, review, and copy work through Bluehost. Keep native work focused on integration, tests, and publication.",
+      "- Send heavy implementation, review, and copy work through the existing Hostinger AI Router/helper. Keep native work focused on integration, tests, and publication.")
+end
+
+-- Strip only the reviewed dev.6 insertion points. Their new behavior is checked
+-- in copybara_all_characters.lua; all preexisting bodies remain byte-compared.
+local function beforeCopyAllCore(text)
+   text = replaceOnce(text, [[   if type(IsLoggedIn) == "function" and type(InCombatLockdown) == "function"
+      and type(UnitGUID) == "function"
+      and C_Timer and type(C_Timer.After) == "function" then
+      for _, event in ipairs({
+         "PLAYER_LOGIN", "UPDATE_CHAT_WINDOWS",
+         "UPDATE_FLOATING_CHAT_WINDOWS", "PLAYER_REGEN_ENABLED",
+      }) do
+         self:RegisterEvent(event, "QueueAutomaticCopy")
+      end
+   end
+]], "")
+   text = replaceOnce(text, "function Copybara:LoadConfig(config, boundary)",
+      "function Copybara:LoadConfig(config)")
+   text = replaceOnce(text, [[   -- Only the private automatic transaction may use these boundaries.
+   -- Manual Apply/Import still follow the original path, including ReloadUI.
+   if boundary ~= nil then
+      if boundary == private.preflight then return true end
+      if boundary ~= private.application then return end
+      if not boundary.before() then return end
+   end
+
+]], "")
+   text = replaceOnce(text, "   if boundary and not boundary.after() then return end\n", "")
+   local first = assert(text:find("private.preflight = {}\n", 1, true))
+   local last = assert(text:find("function Options:Setter", first, true))
+   return text:sub(1, first - 1) .. text:sub(last)
+end
+local function beforeCopyAllView(text)
+   local first = assert(text:find("   local allLabel = Text(", 1, true))
+   local last = assert(text:find("   local transferLabel = Text(", first, true))
+   text = text:sub(1, first - 1) .. text:sub(last)
+   text = text:gsub("%-370", "-236"):gsub("%-394", "-260")
+   text = replaceOnce(text, "      RefreshAll()\n", "")
+   text = replaceOnce(text, [[   local canvas = CreateFrame("Frame")
+   canvas:Hide()
+   canvas.name = addon.displayName
+   local scroll = CreateFrame("ScrollFrame", TocName .. "ReforgedSettingsScrollFrame",
+      canvas, "UIPanelScrollFrameTemplate")
+   scroll:SetPoint("TOPLEFT", canvas, "TOPLEFT", 0, 0)
+   scroll:SetPoint("BOTTOMRIGHT", canvas, "BOTTOMRIGHT", -28, 0)
+   local panel = CreateFrame("Frame", nil, scroll)
+   panel:SetSize(1, 660)
+   scroll:SetScrollChild(panel)
+   local function ResizeContent()
+      panel:SetSize(math.max(1, canvas:GetWidth() - 28),
+         math.max(660, canvas:GetHeight()))
+   end
+   canvas:SetScript("OnSizeChanged", ResizeContent)
+]], [[   local panel = CreateFrame("Frame")
+   panel:Hide()
+   panel.name = addon.displayName
+]])
+   text = replaceOnce(text, '   canvas:SetScript("OnShow", function()\n      ResizeContent()',
+      '   panel:SetScript("OnShow", function()')
+   text = replaceOnce(text, '   canvas:SetScript("OnHide", function()',
+      '   panel:SetScript("OnHide", function()')
+   text = replaceOnce(text, "         canvas, addon.displayName", "         panel, addon.displayName")
+   text = text:gsub("canvas%.categoryID", "panel.categoryID")
+   text = replaceOnce(text, "InterfaceOptions_AddCategory(canvas)", "InterfaceOptions_AddCategory(panel)")
+   text = replaceOnce(text, "panel.categoryID = canvas.name", "panel.categoryID = panel.name")
+   return replaceOnce(text, "   addon.optionsFrame = canvas\n   return canvas",
+      "   addon.optionsFrame = panel\n   return panel")
+end
+local function beforeCopyAllBridge(text)
+   text = replaceOnce(text, "               sv = s.saved,\n", "")
+   return replaceOnce(text, "   s.libs = libs\n", "")
+end
+
 test("scope/core-only-registration-line-changed", function()
    local old = read(baseline .. "/Copybara/Copybara.lua")
    local expected = replaceOnce(old,
       '   self.optionsFrame = LibStub("AceConfigDialog-3.0"):AddToBlizOptions(self.displayName, self.displayName)',
       '   self.optionsFrame = Env.CreateSettingsPanel(self)')
-   check(read(root .. "/Copybara/Copybara.lua") == expected,
+   check(beforeCopyAllCore(read(root .. "/Copybara/Copybara.lua")) == expected,
       "Core differs outside authorized view-registration line")
 end)
 
@@ -762,7 +848,8 @@ for _, toc in ipairs({"Copybara.toc", "Copybara_Vanilla.toc", "Copybara_Wrath.to
       if toc == "Copybara.toc" then
          expected = replaceOnce(expected,
             "## Version: 1.1.2-reforged-dev.2",
-            "## Version: 1.1.2-reforged-dev.4")
+            "## Version: 1.1.2-reforged-dev.6")
+         expected = trayMetadata(expected)
       end
       check(read(root .. path) == expected,
          "TOC metadata/dependencies/order changed beyond UI insertion")
@@ -782,7 +869,8 @@ for _, path in ipairs({
       local expected = read(baseline .. path)
       if path == "/AGENTS.md" then
          expected = replaceOnce(expected,
-            "The current dev.2 package", "The current dev.4 package")
+            "The current dev.2 package", "The current dev.6 package")
+         expected = playerChangelogGuidance(expected)
       end
       check(read(root .. path) == expected,
          "protected source changed: " .. path)
@@ -811,7 +899,19 @@ end]]
    expected = replaceOnce(expected,
       "   local apply = Action(panel, args.copy.name, true)",
       "   local apply = Action(panel, args.copy.name)")
-   check(read(root .. "/Copybara/SettingsUI.lua") == expected,
+   expected = expected .. "\n" .. [[
+-- The native Addon Compartment discovers this callback through the TOC.
+function Copybara_OnAddonCompartmentClick()
+   local panel = Env.Addon and Env.Addon.optionsFrame
+   if not panel then return end
+   if Settings and type(Settings.OpenToCategory) == "function" then
+      Settings.OpenToCategory(panel.categoryID)
+   elseif type(InterfaceOptionsFrame_OpenToCategory) == "function" then
+      InterfaceOptionsFrame_OpenToCategory(panel)
+   end
+end
+]]
+   check(beforeCopyAllView(read(root .. "/Copybara/SettingsUI.lua")) == expected,
       "view differs beyond exact Action replacement and canvas deletion")
 end)
 
@@ -831,13 +931,15 @@ for _, path in ipairs({
       if path == "/Copybara/Copybara.toc" then
          expected = replaceOnce(expected,
             "## Version: 1.1.2-reforged-dev.3",
-            "## Version: 1.1.2-reforged-dev.4")
+            "## Version: 1.1.2-reforged-dev.6")
+         expected = trayMetadata(expected)
       elseif path == "/AGENTS.md" then
          expected = replaceOnce(expected,
-            "The current dev.3 package", "The current dev.4 package")
+            "The current dev.3 package", "The current dev.6 package")
+         expected = playerChangelogGuidance(expected)
       elseif path == "/README.md" then
          expected = replaceOnce(expected,
-            "Version `1.1.2-reforged-dev.3`", "Version `1.1.2-reforged-dev.4`")
+            "Version `1.1.2-reforged-dev.3`", "Version `1.1.2-reforged-dev.6`")
          expected = replaceOnce(expected,
             "For UI binding and scope checks, pass an unchanged checkout of commit `2221826747e4814993f7bea60caeb112996cc1f0` as the second argument:",
             "For UI binding and scope checks, pass unchanged checkouts of commit `2221826747e4814993f7bea60caeb112996cc1f0` (dev.2) and `9aec831c1482798b6cdf2937e85fe2b408996f2d` (dev.3) as the second and third arguments:")
@@ -847,7 +949,15 @@ for _, path in ipairs({
          expected = replaceOnce(expected,
             "Offline validation covers 43 UI", "Offline validation covers 59 UI")
       end
-      check(read(root .. path) == expected,
+      local actual = read(root .. path)
+      if path == "/Copybara/Copybara.lua" then actual = beforeCopyAllCore(actual)
+      elseif path == "/tests/copybara_bridge_mock.lua" then actual = beforeCopyAllBridge(actual)
+      elseif path == "/README.md" then
+         local first = assert(actual:find("## Copy to all characters\n", 1, true))
+         local last = assert(actual:find("## Development status\n", first, true))
+         actual = actual:sub(1, first - 1) .. actual:sub(last)
+      end
+      check(actual == expected,
          "native revision changed protected file: " .. path)
    end)
 end

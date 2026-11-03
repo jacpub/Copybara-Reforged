@@ -110,6 +110,8 @@ function M.install(root, E, libs, s, mode)
       end
    end
    function N:GetValue() return self.value end
+   function N:SetChecked(value) self.checked = value and true or false end
+   function N:GetChecked() return self.checked end
    function N:SetText(text)
       self.text = tostring(text or "")
       if self.fontString then self.fontString.text = self.text end
@@ -192,6 +194,7 @@ function M.install(root, E, libs, s, mode)
       UIDropDownMenuTemplate = true, UIPanelButtonTemplate = true,
       UIPanelButtonNoTooltipTemplate = true,
       UIPanelScrollFrameTemplate = true,
+      UICheckButtonTemplate = true,
    }
    E.CreateFrame = function(kind, name, parent, template)
       assert(not template or templates[template], "unknown template")
@@ -386,7 +389,17 @@ function M.install(root, E, libs, s, mode)
       box.text = text
       if not defer then fire(box, "OnTextChanged", true) end
    end
+   function u.content(panel)
+      for _, node in ipairs(u.nodes) do
+         if node.parent == panel and node.kind == "ScrollFrame"
+            and node.properties.SetScrollChild then
+            return node.properties.SetScrollChild[1]
+         end
+      end
+      return panel
+   end
    function u.button(panel, caption)
+      panel = u.content(panel)
       for _, node in ipairs(u.nodes) do
          if node.parent == panel and node.kind == "Button"
             and node:GetText() == caption then return node end

@@ -241,6 +241,7 @@ local function build(mode, empty)
             same(defaults, {profile = {}}, "profile defaults changed")
             local db = {
                profiles = s.saved.profiles,
+               sv = s.saved,
                profile = s.saved.profiles[s.current],
             }
             function db:GetCurrentProfile() return s.current end
@@ -272,6 +273,7 @@ local function build(mode, empty)
       end,
    })
 
+   s.libs = libs
    s.ui = uiSupport.install(uiRoot, E, libs, s, mode)
 
    function s.start()

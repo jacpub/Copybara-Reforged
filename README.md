@@ -20,11 +20,19 @@ You can transfer settings through the addon or use its `!COPYBARA:` import/expor
 3. Choose Apply. Applying a valid configuration changes the chat settings and reloads the UI.
 4. To transfer settings as text, use Export for the selected source and Import on the other character. Importing a valid configuration also changes the chat settings and reloads the UI.
 
+## Copy to all characters
+
+Choose a saved source, then use the separate All characters area. Checking Copy to all characters opens a warning that names the source and explains what will be replaced. Nothing changes until you confirm.
+
+The addon keeps the setup as it was when you confirmed. It copies it to the current character when chat has loaded and you are out of combat, then reloads the UI. Other characters receive it once when you log in with Copybara enabled on the same account and game version, including new characters. Characters that are logged out are not changed immediately.
+
+Turning the option off stops future copies without undoing layouts already applied. Restore backup returns this character to its setup before the automatic copy and turns copying off for the account. Restoring also asks for confirmation and reloads the UI when successful. Later changes to the saved source do not change the confirmed copy.
+
 ## Development status
 
 A tester reported Export rejecting a saved profile with "Invalid fields in chat window 1." This preview adds the rejected field, Lua type, and reason to that message so the cause can be identified. Invalid settings remain rejected.
 
-The project targets World of Warcraft Retail and Forever. Version `1.1.2-reforged-dev.4` adds a Copybara-owned settings panel with the capybara scribe, saved-source selection, Apply, and a copyable import/export editor. It is a development preview targeting Retail 12.1.5; Forever compatibility has not been verified. The new panel still needs in-game visual, focus, scaling, combat/taint, and persistence testing.
+The project targets World of Warcraft Retail and Forever. Version `1.1.2-reforged-dev.6` adds a Copybara-owned settings panel with the capybara scribe, saved-source selection, Apply, and a copyable import/export editor. It is a development preview targeting Retail 12.1.5; Forever compatibility has not been verified. The new panel still needs in-game visual, focus, scaling, combat/taint, and persistence testing.
 
 ## Developer details
 

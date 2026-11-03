@@ -63,9 +63,21 @@ function Env.CreateSettingsPanel(addon)
    local importInfo = {"import", option = args.import}
    local exportInfo = {"export", option = args.export}
 
-   local panel = CreateFrame("Frame")
-   panel:Hide()
-   panel.name = addon.displayName
+   local canvas = CreateFrame("Frame")
+   canvas:Hide()
+   canvas.name = addon.displayName
+   local scroll = CreateFrame("ScrollFrame", TocName .. "ReforgedSettingsScrollFrame",
+      canvas, "UIPanelScrollFrameTemplate")
+   scroll:SetPoint("TOPLEFT", canvas, "TOPLEFT", 0, 0)
+   scroll:SetPoint("BOTTOMRIGHT", canvas, "BOTTOMRIGHT", -28, 0)
+   local panel = CreateFrame("Frame", nil, scroll)
+   panel:SetSize(1, 660)
+   scroll:SetScrollChild(panel)
+   local function ResizeContent()
+      panel:SetSize(math.max(1, canvas:GetWidth() - 28),
+         math.max(660, canvas:GetHeight()))
+   end
+   canvas:SetScript("OnSizeChanged", ResizeContent)
 
    local icon = panel:CreateTexture(nil, "ARTWORK")
    icon:SetSize(36, 36)
@@ -118,9 +130,50 @@ function Env.CreateSettingsPanel(addon)
    applyHelp:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -194)
    applyHelp:SetHeight(32)
 
+   local allLabel = Text(panel, "GameFontNormal", "All characters")
+   allLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -230)
+   allLabel:SetHeight(20)
+
+   local all = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+   all:SetSize(24, 24)
+   all:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -250)
+   local allCaption = Text(panel, "GameFontHighlightSmall", "Copy to all characters")
+   allCaption:SetPoint("LEFT", all, "RIGHT", 2, 0)
+   allCaption:SetPoint("RIGHT", panel, "RIGHT", -134, 0)
+   allCaption:SetHeight(24)
+
+   local restore = Action(panel, "Restore backup")
+   restore:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -250)
+
+   local allStatus = Text(panel, "GameFontHighlightSmall", "", amber)
+   allStatus:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -278)
+   allStatus:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -278)
+   allStatus:SetHeight(32)
+
+   local allHelp = Text(panel, "GameFontHighlightSmall",
+      "Uses a saved copy of the selected source once per character after login. Turning this off keeps copied layouts. Restore backup restores this character and turns copying off.")
+   allHelp:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -312)
+   allHelp:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -312)
+   allHelp:SetHeight(48)
+
+   local function RefreshAll()
+      local enabled, status, recoverable = addon:GetCopyAllStatus()
+      all:SetChecked(enabled)
+      allStatus:SetText(status)
+      if recoverable then restore:Enable() else restore:Disable() end
+   end
+   all:SetScript("OnClick", function()
+      local requested = all:GetChecked() and true or false
+      RefreshAll()
+      addon:RequestCopyAll(requested, RefreshAll)
+   end)
+   restore:SetScript("OnClick", function()
+      addon:RequestRestoreAutomatic(RefreshAll)
+   end)
+
    local transferLabel = Text(panel, "GameFontNormal", args.transmitInputBox.name)
-   transferLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -236)
-   transferLabel:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -236)
+   transferLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -370)
+   transferLabel:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -370)
    transferLabel:SetHeight(20)
 
    local editor = gui:Create("MultiLineEditBox")
@@ -129,7 +182,7 @@ function Env.CreateSettingsPanel(addon)
    editor:DisableButton(true)
    editor:SetNumLines(10)
    editor:SetMaxLetters(0)
-   editor:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -260)
+   editor:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -394)
    editor:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -18, 132)
    editor.frame:Show()
 
@@ -291,14 +344,16 @@ function Env.CreateSettingsPanel(addon)
       source:SetWidth(math.max(80, width - 158))
    end)
 
-   panel:SetScript("OnShow", function()
+   canvas:SetScript("OnShow", function()
+      ResizeContent()
       source:SetWidth(math.max(80, panel:GetWidth() - 158))
       RefreshSources()
       RefreshText()
+      RefreshAll()
       -- Do not steal focus, capture settings, save a profile or apply data.
    end)
 
-   panel:SetScript("OnHide", function()
+   canvas:SetScript("OnHide", function()
       FlushText()
       ClearLocalFocus()
       -- Existing AceGUI editor Escape clears focus. Settings owns closing
@@ -307,19 +362,30 @@ function Env.CreateSettingsPanel(addon)
 
    if modern then
       local category = Settings.RegisterCanvasLayoutCategory(
-         panel, addon.displayName
+         canvas, addon.displayName
       )
       -- Preserve the bundled AddToBlizOptions top-level identity convention:
       -- optionsFrame is a canvas frame; its .name is the category identifier.
       category.ID = addon.displayName
-      panel.categoryID = category:GetID()
+      canvas.categoryID = category:GetID()
       Settings.RegisterAddOnCategory(category)
    else
       -- Retain the existing registration fallback, not a test-only UI.
-      InterfaceOptions_AddCategory(panel)
-      panel.categoryID = panel.name
+      InterfaceOptions_AddCategory(canvas)
+      canvas.categoryID = canvas.name
    end
 
-   addon.optionsFrame = panel
-   return panel
+   addon.optionsFrame = canvas
+   return canvas
+end
+
+-- The native Addon Compartment discovers this callback through the TOC.
+function Copybara_OnAddonCompartmentClick()
+   local panel = Env.Addon and Env.Addon.optionsFrame
+   if not panel then return end
+   if Settings and type(Settings.OpenToCategory) == "function" then
+      Settings.OpenToCategory(panel.categoryID)
+   elseif type(InterfaceOptionsFrame_OpenToCategory) == "function" then
+      InterfaceOptionsFrame_OpenToCategory(panel)
+   end
 end

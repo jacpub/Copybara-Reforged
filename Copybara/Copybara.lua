@@ -333,6 +333,16 @@ function Copybara:OnInitialize()
    self.optionsFrame = Env.CreateSettingsPanel(self)
 
    self:RegisterEvent("PLAYER_LOGOUT", "SaveConfig")
+   if type(IsLoggedIn) == "function" and type(InCombatLockdown) == "function"
+      and type(UnitGUID) == "function"
+      and C_Timer and type(C_Timer.After) == "function" then
+      for _, event in ipairs({
+         "PLAYER_LOGIN", "UPDATE_CHAT_WINDOWS",
+         "UPDATE_FLOATING_CHAT_WINDOWS", "PLAYER_REGEN_ENABLED",
+      }) do
+         self:RegisterEvent(event, "QueueAutomaticCopy")
+      end
+   end
 end
 
 function Copybara:GetConfig()
@@ -438,7 +448,7 @@ function Copybara:GetExportString()
    return encoded
 end
 
-function Copybara:LoadConfig(config)
+function Copybara:LoadConfig(config, boundary)
    local count = Constants and Constants.ChatFrameConstants
       and Constants.ChatFrameConstants.MaxChatWindows or NUM_CHAT_WINDOWS
    if not finite(count) or count < 1 or count % 1 ~= 0 then
@@ -567,6 +577,14 @@ function Copybara:LoadConfig(config)
       end
    end
 
+   -- Only the private automatic transaction may use these boundaries.
+   -- Manual Apply/Import still follow the original path, including ReloadUI.
+   if boundary ~= nil then
+      if boundary == private.preflight then return true end
+      if boundary ~= private.application then return end
+      if not boundary.before() then return end
+   end
+
    for i = 1, count do
       local frame, saved, api = frames[i], config[i], operations[i]
       frame:SetParent(targets[i])
@@ -592,7 +610,279 @@ function Copybara:LoadConfig(config)
          api[5](frame, saved.DefaultChannels[j])
       end
    end
+   if boundary and not boundary.after() then return end
    ReloadUI()
+end
+
+private.preflight = {}
+
+local function generation(value)
+   return finite(value) and value >= 1 and value % 1 == 0
+      and value <= 9007199254740991
+end
+
+local function payload(value)
+   return type(value) == "string" and value:match("^!COPYBARA:.+") ~= nil
+end
+
+local function account(self)
+   local db = self.DB
+   local sv = type(db) == "table" and rawget(db, "sv")
+   if not plain(sv) then return end
+   return sv
+end
+
+local function stateValid(state)
+   if state == nil then return true end
+   if not plain(state) or state.version ~= 1
+      or not generation(state.serial) or not plain(state.characters) then
+      return false
+   end
+   local job = state.job
+   if job ~= nil and (not plain(job) or job.generation ~= state.serial
+      or type(job.source) ~= "string" or job.source == ""
+      or not payload(job.preset)) then return false end
+   for id, record in pairs(state.characters) do
+      if type(id) ~= "string" or not id:match("^Player%-%d+%-%x+$")
+         or not plain(record) then return false end
+      if record.generation ~= nil and (not generation(record.generation)
+         or record.generation > state.serial) then return false end
+      local backup = record.backup
+      if backup ~= nil and (not plain(backup)
+         or not generation(backup.generation)
+         or backup.generation > state.serial
+         or not payload(backup.preset)) then return false end
+   end
+   return true
+end
+
+local function identity()
+   if type(UnitGUID) ~= "function" then return end
+   local ok, id = pcall(UnitGUID, "player")
+   if ok and type(id) == "string" and id:match("^Player%-%d+%-%x+$") then
+      return id
+   end
+end
+
+local function ready()
+   if type(IsLoggedIn) ~= "function" or type(InCombatLockdown) ~= "function" then
+      return false
+   end
+   local ok, loggedIn = pcall(IsLoggedIn)
+   local safe, combat = pcall(InCombatLockdown)
+   if not ok or loggedIn ~= true or not safe or combat ~= false then return false end
+   local count = Constants and Constants.ChatFrameConstants
+      and Constants.ChatFrameConstants.MaxChatWindows or NUM_CHAT_WINDOWS
+   if not generation(count) then return false end
+   -- Pinned Retail FloatingChatFrameMixin sets this only AFTER its native
+   -- UPDATE_CHAT_WINDOWS / UPDATE_FLOATING_CHAT_WINDOWS restoration.
+   for i = 1, count do
+      local frame = _G["ChatFrame" .. i]
+      if not frame or (frame.isInitialized ~= 1 and frame.isInitialized ~= true) then
+         return false
+      end
+   end
+   return true
+end
+
+local function decode(self, text)
+   local config, why = private.StringToTable(text)
+   if not config then return fail(self, why or "Invalid saved copy.") end
+   if private.ValidateConfig(self, config) then return config end
+end
+
+local function snapshot(self, config)
+   if not config or not private.ValidateConfig(self, config) then return end
+   local text, why = private.TableToString(config)
+   if not text then return fail(self, why) end
+   local frozen = decode(self, text)
+   if frozen then return text, frozen end
+end
+
+local function transaction(self, config, before, after)
+   if private.application then return end
+   local boundary = {before = before, after = after}
+   private.application = boundary
+   local ok = pcall(self.LoadConfig, self, config, boundary)
+   private.application = nil
+   if not ok then
+      fail(self, "Chat copy failed. Your automatic backup has been kept.")
+   end
+end
+
+function Copybara:GetCopyAllStatus()
+   local sv = account(self)
+   local state = sv and sv.copyAll
+   if not sv or not stateValid(state) then
+      return false, "All-character copy is unavailable. Saved data has been left unchanged.", false
+   end
+   local id = identity()
+   local record = state and id and state.characters[id]
+   local restore = record and record.backup ~= nil or false
+   if not state or not state.job then return false, "Off.", restore end
+   local job = state.job
+   local timing = record and record.generation == job.generation
+      and "Copied to this character." or "Waiting for chat to finish loading or combat to end."
+   return true, "Source: " .. job.source .. "\n" .. timing, restore
+end
+
+function Copybara:QueueAutomaticCopy()
+   local sv = account(self)
+   local state = sv and sv.copyAll
+   if not stateValid(state) or not state or not state.job
+      or not C_Timer or type(C_Timer.After) ~= "function" then return end
+   local job = state.job
+   local gen = job.generation
+   if private.queued == gen or private.attempted == gen then return end
+   private.queued = gen
+   -- One event-driven defer lets native event handlers finish restoration.
+   -- No timer is scheduled by this callback, and no geometry hook is used.
+   local ok = pcall(C_Timer.After, 0, function()
+      if private.queued == gen then private.queued = nil end
+      if account(self) ~= sv or sv.copyAll ~= state
+         or not stateValid(state) or state.job ~= job
+         or job.generation ~= gen or not ready() then return end
+      local id = identity()
+      if not id then return end
+      local record = state.characters[id]
+      if record and record.generation == gen then return end
+      -- ponytail: one native attempt per generation per session; failures
+      -- retry on a later login, not on every chat update.
+      private.attempted = gen
+      local config = decode(self, job.preset)
+      if not config then return end
+      local function active()
+         return account(self) == sv and sv.copyAll == state
+            and stateValid(state) and state.job == job
+            and job.generation == gen and identity() == id and ready()
+            and state.characters[id] == record
+      end
+      transaction(self, config, function()
+         if not active() then return end
+         if not record or not record.backup or record.backup.generation ~= gen then
+            local text, original = snapshot(self, self:GetConfig())
+            if not text or not self:LoadConfig(original, private.preflight) then return end
+            if not active() then return end
+            record = record or {}
+            -- A retry after a partial native failure keeps the first original.
+            record.backup = {generation = gen, preset = text}
+            state.characters[id] = record
+         end
+         return active()
+      end, function()
+         if not active() then return end
+         record.generation = gen
+         return true
+      end)
+   end)
+   if not ok and private.queued == gen then private.queued = nil end
+end
+
+local popupKey = "COPYBARA_REFORGED_ALL_CHARACTERS"
+
+local function confirm(self, text, accept, refresh)
+   if type(StaticPopupDialogs) ~= "table"
+      or type(StaticPopup_Show) ~= "function"
+      or type(StaticPopup_Visible) ~= "function" then
+      return fail(self, "Confirmation is unavailable. Nothing was changed.")
+   end
+   if StaticPopup_Visible(popupKey) then return end
+   StaticPopupDialogs[popupKey] = {
+      text = "%s", button1 = ACCEPT or "Accept", button2 = CANCEL or "Cancel",
+      timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+      OnAccept = function(_, data)
+         if data then data.accept() end
+         if refresh then refresh() end
+      end,
+      OnCancel = function() if refresh then refresh() end end,
+      OnHide = function() if refresh then refresh() end end,
+   }
+   local ok, popup = pcall(StaticPopup_Show, popupKey, text, nil, {accept = accept})
+   if not ok or not popup then
+      fail(self, "Confirmation is unavailable. Nothing was changed.")
+   end
+end
+
+function Copybara:RequestCopyAll(enabled, refresh)
+   local sv = account(self)
+   local state = sv and sv.copyAll
+   if not sv or not stateValid(state) then
+      return fail(self, "All-character saved data is unavailable. Nothing was changed.")
+   end
+   local job = state and state.job
+   if enabled == (job ~= nil) then return end
+   if not identity() or type(IsLoggedIn) ~= "function"
+      or type(InCombatLockdown) ~= "function"
+      or not C_Timer or type(C_Timer.After) ~= "function" then
+      return fail(self, "Character or login readiness is unavailable. Nothing was changed.")
+   end
+   local serial = state and state.serial or 0
+   local function unchanged()
+      return account(self) == sv and sv.copyAll == state
+         and stateValid(state) and (not state or
+            (state.serial == serial and state.job == job))
+   end
+   if not enabled then
+      return confirm(self,
+         "Turn off Copy to all characters?\n\nCharacters that already received the copy keep their chat settings. Future automatic copies will stop.",
+         function()
+            if unchanged() then state.job = nil end
+         end, refresh)
+   end
+   if serial >= 9007199254740991 then
+      return fail(self, "A new copy cannot be created. Nothing was changed.")
+   end
+   -- Freeze through the existing codec BEFORE opening the confirmation.
+   local text = self:GetExportString()
+   local config = text and decode(self, text)
+   if not config or not self:LoadConfig(config, private.preflight) then return end
+   local current = self.DB:GetCurrentProfile()
+   local source = self.DB.profiles[current].selectedCharacter
+   local warning = "Copy saved chat settings from \"" .. source .. "\" to all characters?\n\n"
+      .. "This replaces chat window names, layout, font sizes, colors, transparency, visibility, docking, locks, mouse interaction, message groups and channels.\n\n"
+      .. "This character will receive the copy and reload when its chat windows have loaded and you are out of combat. Other characters, including new characters, receive it once when you log in with this addon enabled on this account and game version. Characters that are logged out will not change now.\n\n"
+      .. "A backup is kept on each character before its automatic copy."
+   confirm(self, warning, function()
+      if not unchanged() then return end
+      local nextState = state or {version = 1, characters = {}}
+      nextState.serial = serial + 1
+      nextState.job = {
+         generation = nextState.serial, source = source, preset = text,
+      }
+      sv.copyAll = nextState
+      self:QueueAutomaticCopy()
+   end, refresh)
+end
+
+function Copybara:RequestRestoreAutomatic(refresh)
+   local sv = account(self)
+   local state = sv and sv.copyAll
+   local id = identity()
+   if not sv or not stateValid(state) or not state or not id then return end
+   local record = state.characters[id]
+   local backup = record and record.backup
+   if not backup then return fail(self, "This character has no automatic-copy backup.") end
+   local config = decode(self, backup.preset)
+   if not config or not self:LoadConfig(config, private.preflight) then return end
+   local serial, job = state.serial, state.job
+   local function active()
+      return account(self) == sv and sv.copyAll == state and stateValid(state)
+         and state.serial == serial and state.job == job
+         and identity() == id and state.characters[id] == record
+         and record.backup == backup and ready()
+   end
+   confirm(self,
+      "Restore this character's last automatic-copy backup?\n\nThis replaces its current chat settings and reloads the UI. Restoring also turns off Copy to all characters. Other characters keep their current layouts. The backup will be kept.",
+      function()
+         if not active() then
+            return fail(self, "Restore is unavailable now. Try again when chat is ready and you are out of combat.")
+         end
+         transaction(self, config, active, function()
+            if not active() then return end
+            state.job = nil
+            return true
+         end)
+      end, refresh)
 end
 
 function Options:Setter(...)
