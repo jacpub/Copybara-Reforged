@@ -1,6 +1,7 @@
 """Offline release checks; never upload, tag or read credentials."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -57,6 +58,28 @@ class ReleaseChecks(unittest.TestCase):
         self.assertNotIn('relations', cf)
         self.assertEqual(wago['supported_retail_patch'], '12.1.5')
         self.assertNotIn('supported_forever_patch', wago)
+
+    def test_shared_toc_keeps_both_client_declarations_without_relabeling_retail_metadata(self):
+        self.build()
+        archive = self.out / f'Copybara-Reforged-{VERSION}-Retail.zip'
+        with zipfile.ZipFile(archive) as z:
+            toc = z.read('Copybara/Copybara.toc').decode('utf-8')
+            interface = re.findall(r'^## Interface: ([^\r\n]+)', toc, re.M)
+            self.assertEqual(interface, ['120105, 16001'])
+        cf = json.loads((self.out / 'curseforge-metadata.json').read_text())
+        wago = json.loads((self.out / 'wago-metadata.json').read_text())
+        self.assertEqual(cf['gameVersionNames'], ['12.1.5'])
+        self.assertNotIn('supported_forever_patch', wago)
+
+    def test_unknown_or_duplicate_client_interfaces_still_reject(self):
+        toc = self.root / 'Copybara/Copybara.toc'
+        original = toc.read_text(encoding='utf-8')
+        for value in ('16001', '120105, 16001, 11509', '120105, 16001, 16001',
+                      '120105, invalid', '160001', '120107, 16001'):
+            with self.subTest(interface=value):
+                toc.write_text(re.sub(r'^## Interface: [^\r\n]+', '## Interface: '+value,
+                                      original, flags=re.M), encoding='utf-8')
+                with self.assertRaises(ValueError): self.build()
 
     def test_reject_versions(self):
         for version in ('../bad', '1.2.3', '1.2.3-beta.1', '1.1.2-;echo bad'):

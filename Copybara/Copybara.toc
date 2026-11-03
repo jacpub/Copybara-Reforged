@@ -1,4 +1,4 @@
-## Interface: 120105
+## Interface: 120105, 16001
 ## Title: Copybara Reforged
 ## IconTexture: Interface\AddOns\Copybara\Media\copybara-reforged-tray.tga
 ## AddonCompartmentFunc: Copybara_OnAddonCompartmentClick

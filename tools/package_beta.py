@@ -63,7 +63,8 @@ def payload(root, version):
 
     require(field('Version') == version, 'Requested version differs from TOC')
     interface = field('Interface')
-    require(interface == '120105', 'Only reviewed Retail interface 120105 is prepared')
+    require(interface in ('120105', '120105, 16001'),
+            'Expected reviewed Retail interface 120105, optionally paired with Forever 16001')
     require(field('Title') == 'Copybara Reforged' and field('Author') == 'MickeyPickey'
             and field('SavedVariables') == 'CopybaraDB', 'Technical identity/credit changed')
     icon = field('IconTexture').replace('\\', '/')

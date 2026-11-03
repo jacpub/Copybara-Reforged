@@ -850,6 +850,7 @@ for _, toc in ipairs({"Copybara.toc", "Copybara_Vanilla.toc", "Copybara_Wrath.to
             "## Version: 1.1.2-reforged-dev.2",
             "## Version: 1.1.2-reforged-dev.6")
          expected = trayMetadata(expected)
+         expected = replaceOnce(expected, "## Interface: 120105\n", "## Interface: 120105, 16001\n")
       end
       check(read(root .. path) == expected,
          "TOC metadata/dependencies/order changed beyond UI insertion")
@@ -933,6 +934,7 @@ for _, path in ipairs({
             "## Version: 1.1.2-reforged-dev.3",
             "## Version: 1.1.2-reforged-dev.6")
          expected = trayMetadata(expected)
+         expected = replaceOnce(expected, "## Interface: 120105\n", "## Interface: 120105, 16001\n")
       elseif path == "/AGENTS.md" then
          expected = replaceOnce(expected,
             "The current dev.3 package", "The current dev.6 package")
