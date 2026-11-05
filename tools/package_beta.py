@@ -1,4 +1,4 @@
-"""Build and verify a Retail beta without network or credential access."""
+"""Prepare offline beta artifacts or a stable ZIP with provider handoff blocked."""
 import argparse
 import hashlib
 import io
@@ -26,9 +26,24 @@ def portable(name):
             f'Nonportable archive path: {name}')
 
 
-def payload(root, version):
-    require(bool(re.fullmatch(r'\d+\.\d+\.\d+-[A-Za-z0-9][A-Za-z0-9.-]*', version)),
-            'Use the prepared prerelease version from the TOC')
+def check_channel(version, channel):
+    require(channel in ('beta', 'stable'), 'Expected beta or stable channel')
+    if channel == 'stable':
+        require(version == '1.0.0', 'Stable preparation requires exactly 1.0.0')
+    else:
+        require(bool(re.fullmatch(r'\d+\.\d+\.\d+-[A-Za-z0-9][A-Za-z0-9.-]*', version)),
+                'Use the prepared prerelease version from the TOC')
+
+
+def unlinked(path):
+    for p in (path, *path.parents):
+        require(not p.is_symlink() and not p.is_junction(),
+                f'Linked path: {p}')
+
+
+def payload(root, version, channel='beta'):
+    check_channel(version, channel)
+    unlinked(root / 'Copybara')
     addon = root / 'Copybara'
     require(addon.is_dir() and not addon.is_symlink(), 'Missing regular Copybara directory')
     files = {}
@@ -65,6 +80,9 @@ def payload(root, version):
     interface = field('Interface')
     require(interface in ('120105', '120105, 16001'),
             'Expected reviewed Retail interface 120105, optionally paired with Forever 16001')
+    if channel == 'stable':
+        require(interface == '120105, 16001',
+                'Stable preparation requires exact Retail and Forever interfaces')
     require(field('Title') == 'Copybara Reforged' and field('Author') == 'MickeyPickey'
             and field('SavedVariables') == 'CopybaraDB', 'Technical identity/credit changed')
     icon = field('IconTexture').replace('\\', '/')
@@ -90,6 +108,7 @@ def payload(root, version):
                     check_reference(name, node.attrib['file'])
     notes_path = root / 'docs' / 'releases' / f'{version}.md'
     for p in (root / 'NOTICE.txt', notes_path):
+        unlinked(p)
         require(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(root),
                 f'Missing regular notice/notes: {p.name}')
     notes = notes_path.read_text(encoding='utf-8')
@@ -110,10 +129,20 @@ def publication_guard(root, version):
     return head
 
 
-def build(root, version, output, publish_check=False):
+def build(root, version, output, publish_check=False, channel='beta'):
+    check_channel(version, channel)
+    unlinked(root)
+    unlinked(output)
     root, output = root.resolve(), output.resolve()
     require(not output.is_relative_to(root / 'Copybara'), 'Output cannot be inside addon source')
-    files, notes = payload(root, version)
+    files, notes = payload(root, version, channel)
+    if channel == 'stable':
+        require(not publish_check,
+                'Stable provider handoff blocked: authoritative dual-client upload schema '
+                'mapping and publication guard are not yet reviewed')
+        for name in ('curseforge-metadata.json', 'wago-metadata.json'):
+            require(not (output / name).exists(),
+                    f'Stable output must not contain provider metadata: {name}')
     commit = publication_guard(root, version) if publish_check else None
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -144,9 +173,24 @@ def build(root, version, output, publish_check=False):
                           for n, b in sorted(files.items())],
                 'archive_sha256': hashlib.sha256(archive).hexdigest()}
     artifacts['manifest.json'] = (json.dumps(manifest, indent=2) + '\n').encode()
+    if channel == 'stable':
+        artifacts = {f'Copybara-Reforged-{version}-Retail-Forever.zip': archive}
+        manifest.pop('client')
+        manifest.pop('interface')
+        manifest.update({
+            'channel': 'stable',
+            'clients': [{'client': 'Retail', 'interface': 120105},
+                        {'client': 'Forever', 'interface': 16001}],
+            'provider_metadata_status': 'blocked',
+            'provider_metadata_blocker': (
+                'A reviewed dual-client provider upload mapping and immutable-source '
+                'guard remain outstanding'),
+        })
+        artifacts['manifest.json'] = (json.dumps(manifest, indent=2) + '\n').encode()
     # Validate all existing outputs before writing any of this build.
     for name, data in artifacts.items():
         dest = output / name
+        unlinked(dest)
         require(not dest.is_symlink(), 'Linked output path')
         require(not dest.exists() or dest.read_bytes() == data, f'Refusing different existing output: {name}')
     output.mkdir(parents=True, exist_ok=True)
@@ -162,11 +206,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--version', required=True)
+    parser.add_argument('--channel', choices=('beta', 'stable'), default='beta')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--publish-check', action='store_true')
     args = parser.parse_args()
     try:
-        result = build(args.root, args.version, args.output, args.publish_check)
+        result = build(args.root, args.version, args.output, args.publish_check, args.channel)
     except (ValueError, OSError, KeyError, ET.ParseError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'Package rejected: {exc}\n')
     print(json.dumps({'files': len(result['files']), 'archive_sha256': result['archive_sha256'],

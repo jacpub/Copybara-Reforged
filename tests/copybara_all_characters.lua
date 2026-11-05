@@ -29,7 +29,7 @@ end
 local base = root .. "/Copybara/External/EmbeddedLibs/"
 local serializer = assert(vendor(base .. "LibSerialize/LibSerialize.lua"))
 local deflate = assert(vendor(base .. "LibDeflate/LibDeflate.lua"))
-local function fresh(saved, id, host)
+local function fresh(saved, id, host, interface)
    local s = H.build("modern", false)
    local e = s.E
    if saved then
@@ -38,6 +38,9 @@ local function fresh(saved, id, host)
    end
    s.id, s.loggedIn, s.combat = id or "Player-1-00000001", true, false
    s.queue, s.events = {}, {}
+   e.GetBuildInfo = function()
+      return "mock", "mock", "mock", interface or 120105
+   end
    e.UnitGUID = function() return s.id end
    e.IsLoggedIn = function() return s.loggedIn end
    e.InCombatLockdown = function() return s.combat end
@@ -48,7 +51,8 @@ local function fresh(saved, id, host)
    e.StaticPopupDialogs = {}
    e.StaticPopup_Visible = function() return s.popup ~= nil end
    e.StaticPopup_Show = function(key, text, _, data)
-      s.popup = {key=key, text=text, data=data}
+      s.popup = {key=key, text=text, data=data, shown=true,
+         dialog=e.StaticPopupDialogs[key]}
       return s.popup
    end
    s.libs.LibSerialize, s.libs.LibDeflate = serializer, deflate
@@ -76,14 +80,20 @@ local function fresh(saved, id, host)
    end
    function s.answer(kind)
       local popup = assert(s.popup)
-      s.popup = nil
-      local dialog = e.StaticPopupDialogs[popup.key]
-      if kind == "accept" then dialog.OnAccept({}, popup.data)
+      local dialog = popup.dialog
+      if kind == "accept" then
+         s.inAccept = true
+         dialog.OnAccept(popup, popup.data)
+         s.inAccept = false
       elseif kind == "cancel" or kind == "escape" then
          assert(dialog.hideOnEscape)
-         dialog.OnCancel({}, popup.data)
+         dialog.OnCancel(popup, popup.data)
       end
-      dialog.OnHide({})
+      -- Native acceptance precedes hide. Completing an old request must
+      -- not clear a replacement request opened by its callback.
+      popup.shown = false
+      if s.popup == popup then s.popup = nil end
+      dialog.OnHide(popup)
    end
    function s.enable()
       s.a:RequestCopyAll(true)
@@ -98,6 +108,10 @@ local function fresh(saved, id, host)
       return value
    end
    return s
+end
+
+if arg[2] == "reload-fixture" then
+   return {fresh=fresh, H=H}
 end
 
 test("default-off upgrade and unchanged export/profile data", function()

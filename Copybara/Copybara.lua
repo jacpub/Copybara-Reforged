@@ -40,6 +40,12 @@ local function finite(value)
    return type(value) == "number" and value == value and value - value == 0
 end
 
+function private.forever()
+   if type(GetBuildInfo) ~= "function" then return false end
+   local ok, _, _, _, interface = pcall(GetBuildInfo)
+   return ok and finite(interface) and interface >= 16000 and interface < 20000
+end
+
 local function plain(value)
    return type(value) == "table" and getmetatable(value) == nil
 end
@@ -456,6 +462,9 @@ function Copybara:LoadConfig(config, boundary)
    end
    if not private.ValidateConfig(self, config, count) then return end
 
+   if private.forever() and boundary == nil then
+      return private.ManualReload(self, config)
+   end
    local required = {
       {"SetChatWindowName", SetChatWindowName},
       {"SetChatWindowColor", SetChatWindowColor},
@@ -469,7 +478,8 @@ function Copybara:LoadConfig(config, boundary)
       {"ReloadUI", ReloadUI},
    }
    for _, entry in ipairs(required) do
-      if type(entry[2]) ~= "function" then
+      if type(entry[2]) ~= "function"
+         or (private.forever() and _G[entry[1]] ~= entry[2]) then
          return fail(self, "Copybara requires " .. entry[1] .. ".")
       end
    end
@@ -577,14 +587,17 @@ function Copybara:LoadConfig(config, boundary)
       end
    end
 
-   -- Only the private automatic transaction may use these boundaries.
-   -- Manual Apply/Import still follow the original path, including ReloadUI.
+   -- Identity-only boundaries. Neither config fields nor public callbacks
+   -- can request a staged operation or authorize a transaction.
    if boundary ~= nil then
       if boundary == private.preflight then return true end
-      if boundary ~= private.application then return end
-      if not boundary.before() then return end
+      if boundary ~= private.stage then
+         if boundary ~= private.application then return end
+         if private.forever() or not boundary.before() then return end
+      end
    end
 
+   local function apply()
    for i = 1, count do
       local frame, saved, api = frames[i], config[i], operations[i]
       frame:SetParent(targets[i])
@@ -610,11 +623,16 @@ function Copybara:LoadConfig(config, boundary)
          api[5](frame, saved.DefaultChannels[j])
       end
    end
-   if boundary and not boundary.after() then return end
-   ReloadUI()
+   if boundary and boundary == private.application and not boundary.after() then return end
+   if not private.forever() then ReloadUI() end
+   return true
+   end
+   if boundary == private.stage then return apply end
+   return apply()
 end
 
 private.preflight = {}
+private.stage = {}
 
 local function generation(value)
    return finite(value) and value >= 1 and value % 1 == 0
@@ -700,6 +718,7 @@ local function snapshot(self, config)
 end
 
 local function transaction(self, config, before, after)
+   if private.forever() then return end
    if private.application then return end
    local boundary = {before = before, after = after}
    private.application = boundary
@@ -709,6 +728,81 @@ local function transaction(self, config, before, after)
       fail(self, "Chat copy failed. Your automatic backup has been kept.")
    end
 end
+
+-- FOREVER RELOAD HELPERS BEGIN
+-- Staging and the accept-time checks are read-only. Saved work starts only
+-- after the native accept callback has requested the deferred reload.
+function private.PrepareReload(self, config, guard, before, after, prepare)
+   if not ready() or not guard()
+      or not self:LoadConfig(config, private.stage) then return end
+   return function()
+      if not ready() or not guard() then
+         return fail(self, "The copy is no longer ready. Nothing was changed.")
+      end
+      if prepare and not prepare() then return end
+      local apply = self:LoadConfig(config, private.stage)
+      if not apply or not ready() or not guard() then return end
+      local reload = ReloadUI
+      if type(reload) ~= "function" then return end
+      local ok = pcall(function()
+         reload()
+         if before then before() end
+         if not apply() then return end
+         if after then after() end
+      end)
+      if not ok then
+         fail(self, "Chat copy failed. Any automatic backup has been kept.")
+      end
+   end
+end
+
+function private.SourceGuard(self, config, text)
+   local db = self.DB
+   if type(db) ~= "table" or type(db.GetCurrentProfile) ~= "function"
+      or type(db.profiles) ~= "table" then return end
+   local ok, current = pcall(db.GetCurrentProfile, db)
+   local profiles = db.profiles
+   local profile = ok and profiles[current]
+   if type(profile) ~= "table" then return end
+   local selected = profile.selectedCharacter
+   local source = profiles[selected]
+   if type(source) ~= "table" or source.chatConfig ~= config then return end
+   return function()
+      local safe, now = pcall(db.GetCurrentProfile, db)
+      return self.DB == db and safe and now == current
+         and db.profiles == profiles and profiles[current] == profile
+         and profile.selectedCharacter == selected and profiles[selected] == source
+         and source.chatConfig == config and private.TableToString(config) == text
+   end
+end
+
+function private.ManualReload(self, config)
+   local text, frozen = snapshot(self, config)
+   if not frozen then return end
+   local input = private.transmitInputBoxText
+   local sourceGuard = private.SourceGuard(self, config, text)
+   local function active()
+      return private.transmitInputBoxText == input
+         and private.TableToString(config) == text
+         and (not sourceGuard or sourceGuard())
+   end
+   local accept = private.PrepareReload(self, frozen, active)
+   if not accept then
+      return fail(self, "Copy is unavailable now. Wait for chat to load and leave combat.")
+   end
+   return private.confirm(self,
+      "Apply these chat settings and reload the UI?", accept)
+end
+
+function private.StateGuard(self, sv, state)
+   local text = private.TableToString(state)
+   if not text then return end
+   return function()
+      return account(self) == sv and sv.copyAll == state
+         and stateValid(state) and private.TableToString(state) == text
+   end
+end
+-- FOREVER RELOAD HELPERS END
 
 function Copybara:GetCopyAllStatus()
    local sv = account(self)
@@ -746,9 +840,9 @@ function Copybara:QueueAutomaticCopy()
       if not id then return end
       local record = state.characters[id]
       if record and record.generation == gen then return end
-      -- ponytail: one native attempt per generation per session; failures
-      -- retry on a later login, not on every chat update.
-      private.attempted = gen
+      -- Retail keeps one transaction attempt per generation per session.
+      -- Forever consumes its attempt only when confirmation is displayed.
+      if not private.forever() then private.attempted = gen end
       local config = decode(self, job.preset)
       if not config then return end
       local function active()
@@ -756,6 +850,44 @@ function Copybara:QueueAutomaticCopy()
             and stateValid(state) and state.job == job
             and job.generation == gen and identity() == id and ready()
             and state.characters[id] == record
+      end
+      if private.forever() then
+         local stateGuard = private.StateGuard(self, sv, state)
+         if not stateGuard then return end
+         local backup
+         local accept = private.PrepareReload(self, config, function()
+            return active() and stateGuard()
+         end, function()
+            if backup then
+               record = record or {}
+               record.backup = backup
+               state.characters[id] = record
+            end
+         end, function()
+            record.generation = gen
+         end, function()
+            -- Capture only within native acceptance. A partial-failure retry
+            -- keeps the first same-generation original without recapturing.
+            if record and record.backup and record.backup.generation == gen then
+               return true
+            end
+            local ok, live = pcall(self.GetConfig, self)
+            if not ok then
+               return fail(self, "Cannot capture the automatic backup. Nothing was changed.")
+            end
+            local text, original = snapshot(self, live)
+            if not text or not self:LoadConfig(original, private.preflight) then return end
+            backup = {generation = gen, preset = text}
+            return true
+         end)
+         if accept then
+            if private.confirm(self,
+               "Copy saved chat settings from \"" .. job.source
+                  .. "\" to this character and reload the UI?", accept) then
+               private.attempted = gen
+            end
+         end
+         return
       end
       transaction(self, config, function()
          if not active() then return end
@@ -780,28 +912,48 @@ end
 
 local popupKey = "COPYBARA_REFORGED_ALL_CHARACTERS"
 
-local function confirm(self, text, accept, refresh)
+function private.confirm(self, text, accept, refresh)
    if type(StaticPopupDialogs) ~= "table"
       or type(StaticPopup_Show) ~= "function"
       or type(StaticPopup_Visible) ~= "function" then
       return fail(self, "Confirmation is unavailable. Nothing was changed.")
    end
    if StaticPopup_Visible(popupKey) then return end
+   local token, popup, completed = {}, nil, false
+   local function finish(frame, data)
+      if completed or frame ~= popup or data ~= token then return false end
+      completed = true
+      return true
+   end
    StaticPopupDialogs[popupKey] = {
       text = "%s", button1 = ACCEPT or "Accept", button2 = CANCEL or "Cancel",
       timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
-      OnAccept = function(_, data)
-         if data then data.accept() end
+      OnAccept = function(frame, data)
+         if not finish(frame, data) then return end
+         -- Blizzard calls this before hiding the popup. Do not hide it here:
+         -- reload must be requested within this click while it is still shown.
+         accept()
          if refresh then refresh() end
       end,
-      OnCancel = function() if refresh then refresh() end end,
-      OnHide = function() if refresh then refresh() end end,
+      OnCancel = function(frame, data)
+         if finish(frame, data) and refresh then refresh() end
+      end,
+      OnHide = function(frame)
+         if frame ~= popup then return end
+         completed = true
+         if refresh then refresh() end
+      end,
    }
-   local ok, popup = pcall(StaticPopup_Show, popupKey, text, nil, {accept = accept})
-   if not ok or not popup then
+   local ok, shown = pcall(StaticPopup_Show, popupKey, text, nil, token)
+   popup = shown
+   if not ok or not shown then
       fail(self, "Confirmation is unavailable. Nothing was changed.")
+      return
    end
+   return true
 end
+
+local confirm = private.confirm
 
 function Copybara:RequestCopyAll(enabled, refresh)
    local sv = account(self)
@@ -842,8 +994,18 @@ function Copybara:RequestCopyAll(enabled, refresh)
       .. "This replaces chat window names, layout, font sizes, colors, transparency, visibility, docking, locks, mouse interaction, message groups and channels.\n\n"
       .. "This character will receive the copy and reload when its chat windows have loaded and you are out of combat. Other characters, including new characters, receive it once when you log in with this addon enabled on this account and game version. Characters that are logged out will not change now.\n\n"
       .. "A backup is kept on each character before its automatic copy."
+   local sourceGuard
+   if private.forever() then
+      sourceGuard = private.SourceGuard(self, private.SelectedConfig(self), text)
+      if not sourceGuard or not ready() then return end
+      warning = warning .. "\n\nOn Forever, each character asks you to confirm its copy and reload."
+   end
    confirm(self, warning, function()
       if not unchanged() then return end
+      if private.forever() and (not sourceGuard or not sourceGuard()
+         or not ready() or not self:LoadConfig(config, private.preflight)) then
+         return fail(self, "The source or chat readiness changed. Nothing was changed.")
+      end
       local nextState = state or {version = 1, characters = {}}
       nextState.serial = serial + 1
       nextState.job = {
@@ -871,9 +1033,19 @@ function Copybara:RequestRestoreAutomatic(refresh)
          and identity() == id and state.characters[id] == record
          and record.backup == backup and ready()
    end
+   local foreverAccept
+   if private.forever() then
+      local stateGuard = private.StateGuard(self, sv, state)
+      if not stateGuard then return end
+      foreverAccept = private.PrepareReload(self, config, function()
+         return active() and stateGuard()
+      end, nil, function() state.job = nil end)
+      if not foreverAccept then return end
+   end
    confirm(self,
       "Restore this character's last automatic-copy backup?\n\nThis replaces its current chat settings and reloads the UI. Restoring also turns off Copy to all characters. Other characters keep their current layouts. The backup will be kept.",
       function()
+         if foreverAccept then return foreverAccept() end
          if not active() then
             return fail(self, "Restore is unavailable now. Try again when chat is ready and you are out of combat.")
          end

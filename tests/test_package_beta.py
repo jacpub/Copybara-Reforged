@@ -1,6 +1,7 @@
 """Offline release checks; never upload, tag or read credentials."""
 import importlib.util
 import json
+import hashlib
 import re
 from pathlib import Path
 import shutil
@@ -23,6 +24,15 @@ class ReleaseChecks(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / 'source'
         shutil.copytree(ROOT / 'Copybara', self.root / 'Copybara')
+        # Exercise historical beta packaging against an explicitly prepared TOC.
+        # Only the fixture's version changes; current runtime/dependencies stay.
+        toc = self.root / 'Copybara/Copybara.toc'
+        text = toc.read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'^## Version: ([^\r\n]+)', text, re.M), ['1.0.0'])
+        toc.write_text(text.replace('## Version: 1.0.0', '## Version: '+VERSION),
+                       encoding='utf-8')
+        self.stable_toc = text
+        self.stable_notes = (ROOT / 'docs/releases/1.0.0.md').read_bytes()
         shutil.copy2(ROOT / 'NOTICE.txt', self.root / 'NOTICE.txt')
         notes = self.root / 'docs/releases'
         notes.mkdir(parents=True)
@@ -183,6 +193,114 @@ class ReleaseChecks(unittest.TestCase):
         with patch.object(subprocess, 'check_output', side_effect=subprocess.CalledProcessError(1, ['git'])):
             with self.assertRaises(subprocess.CalledProcessError):
                 package.publication_guard(self.root, VERSION)
+
+
+    def stable(self, output=None, publish_check=False):
+        (self.root / 'Copybara/Copybara.toc').write_text(self.stable_toc, encoding='utf-8')
+        (self.root / 'docs/releases/1.0.0.md').write_bytes(self.stable_notes)
+        return package.build(self.root, '1.0.0', output or self.out,
+                             publish_check, channel='stable')
+
+    def test_stable_inventory_manifest_and_determinism(self):
+        before = {p.relative_to(self.root).as_posix(): p.read_bytes()
+                  for p in (self.root / 'Copybara').rglob('*') if p.is_file()}
+        result = self.stable()
+        self.assertEqual(result, self.stable())
+        other = self.out.parent / 'stable-second'
+        self.stable(other)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ['Copybara-Reforged-1.0.0-Retail-Forever.zip', 'manifest.json'])
+        for p in self.out.iterdir():
+            self.assertEqual(p.read_bytes(), (other / p.name).read_bytes())
+        self.assertEqual(result, json.loads((self.out / 'manifest.json').read_bytes()))
+        self.assertEqual(result['channel'], 'stable')
+        self.assertEqual(result['clients'], [
+            {'client': 'Retail', 'interface': 120105},
+            {'client': 'Forever', 'interface': 16001}])
+        self.assertEqual(result['provider_metadata_status'], 'blocked')
+        self.assertIsNone(result['publication_checked_commit'])
+        self.assertNotIn('client', result)
+        self.assertNotIn('interface', result)
+        archive = self.out / 'Copybara-Reforged-1.0.0-Retail-Forever.zip'
+        self.assertEqual(result['archive_sha256'], hashlib.sha256(archive.read_bytes()).hexdigest())
+        with zipfile.ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(len(z.namelist()), 80)
+            self.assertEqual(z.read('Copybara/Copybara.toc'),
+                             (self.root / 'Copybara/Copybara.toc').read_bytes())
+            for name, data in before.items():
+                if name.endswith(('Copybara_Vanilla.toc', 'Copybara_Wrath.toc', 'Copybara.toc')):
+                    continue
+                self.assertEqual(z.read(name), data)
+                self.assertEqual((self.root / name).read_bytes(), data)
+            self.assertEqual(z.read('Copybara/NOTICE.txt'), (self.root / 'NOTICE.txt').read_bytes())
+            self.assertEqual(z.read('Copybara/REFORGED-CHANGELOG.md'), self.stable_notes)
+            self.assertEqual(z.namelist(), sorted(z.namelist()))
+            self.assertEqual([f['path'] for f in result['files']], z.namelist())
+            for entry in result['files']:
+                data = z.read(entry['path'])
+                self.assertEqual(entry['bytes'], len(data))
+                self.assertEqual(entry['sha256'], hashlib.sha256(data).hexdigest())
+            for info in z.infolist():
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(info.external_attr >> 16, 0o100644)
+
+    def test_channel_boundaries(self):
+        for version in ('1.0.0-alpha.1', '1.0.0-beta.1', VERSION, '1.0.0+build',
+                        '01.0.0', '1.0', '../1.0.0', '1.0.1'):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                package.build(self.root, version, self.out, channel='stable')
+        for channel in ('alpha', 'release', '', None):
+            with self.subTest(channel=channel), self.assertRaises(ValueError):
+                package.build(self.root, '1.0.0', self.out, channel=channel)
+        with self.assertRaises(ValueError):
+            package.build(self.root, '1.0.0', self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_stable_requires_both_interfaces(self):
+        self.stable_toc = self.stable_toc.replace('120105, 16001', '120105')
+        with self.assertRaisesRegex(ValueError, 'exact Retail and Forever'):
+            self.stable()
+        self.assertFalse(self.out.exists())
+
+    def test_stable_handoff_fails_closed_without_git_or_writes(self):
+        with patch.object(subprocess, 'check_output', side_effect=AssertionError('no git')):
+            with self.assertRaisesRegex(ValueError, 'authoritative dual-client'):
+                self.stable(publish_check=True)
+        self.assertFalse(self.out.exists())
+
+    def test_stable_refuses_stale_provider_metadata(self):
+        self.out.mkdir()
+        for name in ('curseforge-metadata.json', 'wago-metadata.json'):
+            with self.subTest(name=name):
+                path = self.out / name
+                path.write_bytes(b'{"releaseType":"beta"}')
+                with self.assertRaisesRegex(ValueError, 'must not contain provider metadata'):
+                    self.stable()
+                self.assertEqual(path.read_bytes(), b'{"releaseType":"beta"}')
+                self.assertEqual(list(self.out.iterdir()), [path])
+                path.unlink()
+
+    def test_stable_shared_safeguards(self):
+        target = self.root / 'Copybara/SettingsUI.lua'
+        original = Path.is_junction
+        with patch.object(Path, 'is_junction', lambda p: p == target or original(p)):
+            with self.assertRaisesRegex(ValueError, 'Linked source'):
+                self.stable()
+        with self.assertRaisesRegex(ValueError, 'Output cannot'):
+            self.stable(self.root / 'Copybara/build')
+        original = Path.is_symlink
+        for target in (self.out.parent, self.root / 'docs', self.root / 'Copybara'):
+            with self.subTest(path=target), patch.object(
+                    Path, 'is_symlink', lambda p: p == target or original(p)):
+                with self.assertRaisesRegex(ValueError, 'Linked'):
+                    self.stable()
+        self.stable()
+        archive = self.out / 'Copybara-Reforged-1.0.0-Retail-Forever.zip'
+        archive.write_bytes(b'keep this')
+        with self.assertRaisesRegex(ValueError, 'Refusing different existing output'):
+            self.stable()
+        self.assertEqual(archive.read_bytes(), b'keep this')
 
 
 if __name__ == '__main__':

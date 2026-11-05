@@ -3,6 +3,9 @@
 local root = assert(arg[1], "repository root required")
 local baseline = assert(arg[2], "read-only current-base root required")
 local nativeBaseline = assert(arg[3], "read-only dev.3 base root required")
+local reloadBaseline = assert(arg[4], "read-only 8907023 baseline root required")
+local reloadScope = assert(loadfile(
+   root .. "/tests/copybara_forever_scope.lua"))()
 local oldArg = arg
 arg = {
    root .. "/Copybara/Copybara.lua",
@@ -763,6 +766,8 @@ end
 -- Strip only the reviewed dev.6 insertion points. Their new behavior is checked
 -- in copybara_all_characters.lua; all preexisting bodies remain byte-compared.
 local function beforeCopyAllCore(text)
+   text = reloadScope(text,
+      read(reloadBaseline .. "/Copybara/Copybara.lua"))
    text = replaceOnce(text, [[   if type(IsLoggedIn) == "function" and type(InCombatLockdown) == "function"
       and type(UnitGUID) == "function"
       and C_Timer and type(C_Timer.After) == "function" then
@@ -848,7 +853,7 @@ for _, toc in ipairs({"Copybara.toc", "Copybara_Vanilla.toc", "Copybara_Wrath.to
       if toc == "Copybara.toc" then
          expected = replaceOnce(expected,
             "## Version: 1.1.2-reforged-dev.2",
-            "## Version: 1.1.2-reforged-dev.6")
+            "## Version: 1.0.0")
          expected = trayMetadata(expected)
          expected = replaceOnce(expected, "## Interface: 120105\n", "## Interface: 120105, 16001\n")
       end
@@ -932,7 +937,7 @@ for _, path in ipairs({
       if path == "/Copybara/Copybara.toc" then
          expected = replaceOnce(expected,
             "## Version: 1.1.2-reforged-dev.3",
-            "## Version: 1.1.2-reforged-dev.6")
+            "## Version: 1.0.0")
          expected = trayMetadata(expected)
          expected = replaceOnce(expected, "## Interface: 120105\n", "## Interface: 120105, 16001\n")
       elseif path == "/AGENTS.md" then
